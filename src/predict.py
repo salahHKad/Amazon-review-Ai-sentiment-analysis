@@ -9,6 +9,9 @@ from data import MODEL_PATH
 # How sure the model must be about a part to count it. A starting guess: tune it.
 THRESHOLD = 0.45
 
+# How far the scores must move from the no-words guess. A starting guess: tune it.
+MIN_SHIFT = 0.10
+
 # Split after punctuation, or before a word that signals a change of opinion.
 SPLIT_PATTERN = re.compile(
     r"[.!?;,]+(?:\s+|$)|\s+(?=(?:but|however|although|though)\b)",
@@ -45,6 +48,8 @@ def unknown_words(model, text: str):
     words = tfidf.build_tokenizer()(text.lower())
     return words, [w for w in words if w not in tfidf.vocabulary_]
 
+FILLER = {"this", "that", "these", "is", "are", "was", "were", "it", "its",
+          "the", "an", "and", "of", "to", "product", "item"}
 
 def show(model, text: str) -> None:
     words, unknown = unknown_words(model, text)
@@ -53,9 +58,19 @@ def show(model, text: str) -> None:
         return
     if unknown:
         print(f"Ignored unknown words: {', '.join(unknown)}")
+    if all(w in FILLER or w in unknown for w in words):
+        print("unsure  (no words that express an opinion)")
+        return
     label, scores, parts = analyze(model, text)
     detail = ", ".join(f"{k} {v:.0%}" for k, v in scores.items())
+
+    _, baseline = predict(model, "")
+    shift = max(abs(scores[k] - baseline[k]) for k in scores)
+    if label != "mixed" and shift < MIN_SHIFT:
+        label = "unsure"
+
     print(f"{label}  (whole review: {detail})")
+    print(f"  shift from no-words guess: {shift:.2f}")
     if len(parts) > 1:
         for part, name, probs in parts:
             print(f"  - {part!r}: {name} {probs[name]:.0%}")
