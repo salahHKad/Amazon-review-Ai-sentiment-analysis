@@ -7,7 +7,7 @@ import joblib
 from data import MODEL_PATH
 
 # How sure the model must be about a part to count it. A starting guess: tune it.
-THRESHOLD = 0.55
+THRESHOLD = 0.45
 
 # Split after punctuation, or before a word that signals a change of opinion.
 SPLIT_PATTERN = re.compile(
