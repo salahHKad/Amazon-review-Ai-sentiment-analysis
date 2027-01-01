@@ -1,90 +1,131 @@
-"""Score new reviews with the saved model."""
+"""Predict sentiment using the saved PyTorch TF-IDF + Logistic Regression model."""
 import re
 import sys
 
-import joblib
+import torch
 
 from data import MODEL_PATH
+from model import LogisticRegression, TfidfVectorizer
 
-# How sure the model must be about a part to count it. A starting guess: tune it.
 THRESHOLD = 0.45
-
-# How far the scores must move from the no-words guess. A starting guess: tune it.
 MIN_SHIFT = 0.10
-
-# Split after punctuation, or before a word that signals a change of opinion.
 SPLIT_PATTERN = re.compile(
     r"[.!?;,]+(?:\s+|$)|\s+(?=(?:but|however|although|though)\b)",
     re.IGNORECASE,
 )
+FILLER = {
+    "this", "that", "these", "is", "are", "was", "were", "it", "its",
+    "the", "an", "and", "of", "to", "product", "item",
+}
 
 
-def predict(model, text: str) -> tuple[str, dict[str, float]]:
-    probs = model.predict_proba([text])[0]
-    scores = {str(c): float(p) for c, p in zip(model.classes_, probs)}
+def load_model():
+    if not MODEL_PATH.exists():
+        raise SystemExit("No model yet. Run: python src/train.py")
+
+    checkpoint = torch.load(MODEL_PATH, map_location="cpu", weights_only=True)
+    vectorizer = TfidfVectorizer.from_state_dict(checkpoint["vectorizer"])
+    classes = checkpoint["classes"]
+    model = LogisticRegression(checkpoint["input_features"], len(classes))
+    model.load_state_dict(checkpoint["model_state"])
+    model.eval()
+    return model, vectorizer, classes
+
+
+def predict(model, vectorizer, classes, text: str):
+    encoded = vectorizer.encode_document(text)
+    indices, values = encoded
+    if values:
+        sparse_indices = torch.tensor(
+            [[0] * len(indices), indices], dtype=torch.long
+        )
+        sparse_values = torch.tensor(values, dtype=torch.float32)
+    else:
+        sparse_indices = torch.empty((2, 0), dtype=torch.long)
+        sparse_values = torch.empty((0,), dtype=torch.float32)
+
+    features = torch.sparse_coo_tensor(
+        sparse_indices, sparse_values,
+        size=(1, len(vectorizer.vocabulary)),
+    ).coalesce()
+
+    with torch.no_grad():
+        probabilities = torch.softmax(model(features), dim=1)[0].tolist()
+
+    scores = {str(label): float(prob) for label, prob in zip(classes, probabilities)}
     return max(scores, key=scores.get), scores
 
 
 def split_parts(text: str) -> list[str]:
     parts = [part.strip() for part in SPLIT_PATTERN.split(text)]
-    # Single words such as "No" or "Well" say too little to score alone.
     return [part for part in parts if len(part.split()) >= 2]
 
 
-def analyze(model, text: str):
-    """Return (label, whole-review scores, scored parts)."""
-    label, scores = predict(model, text)
-    parts = [(part, *predict(model, part)) for part in split_parts(text)]
-    clear = {name for _, name, probs in parts if probs[name] >= THRESHOLD}
-    names = { name for _, name, _ in parts}
+def analyze(model, vectorizer, classes, text: str):
+    label, probabilities = predict(model, vectorizer, classes, text)
+    parts = [
+        (part, *predict(model, vectorizer, classes, part))
+        for part in split_parts(text)
+    ]
+    clear = {
+        name for _, name, probs in parts
+        if probs[name] >= THRESHOLD
+    }
+    names = {name for _, name, _ in parts}
+
     if {"positive", "negative"} <= clear:
         label = "mixed"
-    elif len(parts) and len(names) == 1:
+    elif parts and len(names) == 1:
         label = names.pop()
-    return label, scores, parts
+    return label, probabilities, parts
 
-def unknown_words(model, text: str):
-    tfidf = model["tfidf"]
-    words = tfidf.build_tokenizer()(text.lower())
-    return words, [w for w in words if w not in tfidf.vocabulary_]
 
-FILLER = {"this", "that", "these", "is", "are", "was", "were", "it", "its",
-          "the", "an", "and", "of", "to", "product", "item"}
+def unknown_words(vectorizer, text: str):
+    words = vectorizer.tokenize(text)
+    return words, [word for word in words if word not in vectorizer.vocabulary]
 
-def show(model, text: str) -> None:
-    words, unknown = unknown_words(model, text)
-    if len(unknown) == len(words):
+
+def show(model, vectorizer, classes, text: str) -> None:
+    words, unknown = unknown_words(vectorizer, text)
+    if not words or len(unknown) == len(words):
         print("unsure  (I don't know any of these words)")
         return
     if unknown:
         print(f"Ignored unknown words: {', '.join(unknown)}")
-    if all(w in FILLER or w in unknown for w in words):
+    if all(word in FILLER or word in unknown for word in words):
         print("unsure  (no words that express an opinion)")
         return
-    label, scores, parts = analyze(model, text)
-    detail = ", ".join(f"{k} {v:.0%}" for k, v in scores.items())
 
-    _, baseline = predict(model, "")
-    shift = max(abs(scores[k] - baseline[k]) for k in scores)
+    label, probabilities, parts = analyze(model, vectorizer, classes, text)
+    detail = ", ".join(f"{key} {value:.0%}" for key, value in probabilities.items())
+    _, baseline = predict(model, vectorizer, classes, "")
+    shift = max(abs(probabilities[key] - baseline[key]) for key in probabilities)
+
     if label != "mixed" and shift < MIN_SHIFT:
         label = "unsure"
 
     print(f"{label}  (whole review: {detail})")
     print(f"  shift from no-words guess: {shift:.2f}")
     if len(parts) > 1:
-        for part, name, probs in parts:
-            print(f"  - {part!r}: {name} {probs[name]:.0%}")
+        for part, name, part_scores in parts:
+            print(f"  - {part!r}: {name} {part_scores[name]:.0%}")
 
 
 def main() -> None:
-    if not MODEL_PATH.exists():
-        raise SystemExit("No model yet. Run: python src/train.py")
-    model = joblib.load(MODEL_PATH)
+    model, vectorizer, classes = load_model()
     if len(sys.argv) > 1:
-        show(model, " ".join(sys.argv[1:]))
+        show(model, vectorizer, classes, " ".join(sys.argv[1:]))
         return
-    while text := input("Review (empty to quit): ").strip():
-        show(model, text)
+
+    while True:
+        try:
+            text = input("Review (empty to quit): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not text:
+            break
+        show(model, vectorizer, classes, text)
 
 
 if __name__ == "__main__":

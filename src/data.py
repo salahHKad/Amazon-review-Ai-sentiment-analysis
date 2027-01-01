@@ -1,4 +1,4 @@
-"""Load the review CSV and turn star ratings into sentiment labels."""
+"""Load Amazon reviews and convert star ratings into sentiment labels."""
 import shutil
 from pathlib import Path
 
@@ -7,28 +7,28 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 DATASET_DIR = ROOT / "dataset"
 DATASET_FILE = DATASET_DIR / "Reviews.csv"
-KAGGLE_ID = "jillanisofttech/amazon-product-reviews"
-MODEL_PATH = ROOT / "models" / "sentiment.joblib"
+MODEL_PATH = ROOT / "models" / "sentiment.pt"
+REPORT_DIR = ROOT / "reports"
 
-# Common column names in Amazon review datasets (matched ignoring case).
-TEXT_COLUMNS = ["reviewText", "review_body", "reviews.text", "verified_reviews",
-                "review_content", "Text", "review"]
-RATING_COLUMNS = ["overall", "rating", "reviews.rating", "star_rating",
-                  "Score", "stars"]
+KAGGLE_ID = "jillanisofttech/amazon-product-reviews"
+
+TEXT_COLUMNS = [
+    "reviewText", "review_body", "reviews.text", "verified_reviews",
+    "review_content", "Text", "review",
+]
+RATING_COLUMNS = ["overall", "rating", "reviews.rating", "star_rating", "Score", "stars"]
 
 
 def get_dataset() -> Path:
-    """Return dataset/Reviews.csv, downloading it first if it is missing."""
+    """Return dataset/Reviews.csv, downloading it from Kaggle if missing."""
     if DATASET_FILE.exists():
         return DATASET_FILE
 
-    import kagglehub  # only needed for the download
+    import kagglehub  # imported only when a download is required
 
     print("Dataset not found, downloading from Kaggle...")
     source = Path(kagglehub.dataset_download(KAGGLE_ID)) / DATASET_FILE.name
-    DATASET_DIR.mkdir(exist_ok=True)
-    # Copy to a temporary name first, so an interrupted copy is not mistaken
-    # for the full dataset on the next run.
+    DATASET_DIR.mkdir(parents=True, exist_ok=True)
     partial = DATASET_FILE.with_suffix(".part")
     shutil.copy(source, partial)
     partial.replace(DATASET_FILE)
@@ -43,7 +43,7 @@ def read_csv(path: Path) -> pd.DataFrame:
 
 
 def pick_column(df: pd.DataFrame, chosen: str | None, candidates: list[str]) -> str:
-    lookup = {c.lower(): c for c in df.columns}
+    lookup = {str(column).lower(): column for column in df.columns}
     for name in ([chosen] if chosen else candidates):
         if name.lower() in lookup:
             return lookup[name.lower()]
@@ -61,24 +61,31 @@ def to_sentiment(rating: float) -> str:
     return "neutral"
 
 
-def load_reviews(path: Path, text_col: str | None = None,
-                 rating_col: str | None = None) -> pd.DataFrame:
+def load_reviews(
+    path: Path,
+    text_col: str | None = None,
+    rating_col: str | None = None,
+) -> pd.DataFrame:
     raw = read_csv(path)
-    text = pick_column(raw, text_col, TEXT_COLUMNS)
-    rating = pick_column(raw, rating_col, RATING_COLUMNS)
+    text_column = pick_column(raw, text_col, TEXT_COLUMNS)
+    rating_column = pick_column(raw, rating_col, RATING_COLUMNS)
 
     df = pd.DataFrame({
-        "text": raw[text],
-        "rating": pd.to_numeric(raw[rating], errors="coerce"),
+        "text": raw[text_column],
+        "rating": pd.to_numeric(raw[rating_column], errors="coerce"),
     }).dropna()
-    # The reviews contain HTML line breaks such as <br />.
-    df["text"] = (df["text"].astype(str)
-                  .str.replace(r"<br\s*/?>", " ", regex=True)
-                  .str.strip())
+
+    df["text"] = (
+        df["text"].astype(str)
+        .str.replace(r"<br\s*/?>", " ", regex=True)
+        .str.strip()
+    )
     df = df[(df["text"] != "") & df["rating"].between(1, 5)]
-    # Duplicates could land in both train and test and inflate the score.
     df = df.drop_duplicates(subset="text")
     df["sentiment"] = df["rating"].apply(to_sentiment)
-    print(f"Text column: {text} | Rating column: {rating} | "
-          f"Rows kept: {len(df)} of {len(raw)}")
+
+    print(
+        f"Text column: {text_column} | Rating column: {rating_column} | "
+        f"Rows kept: {len(df)} of {len(raw)}"
+    )
     return df.reset_index(drop=True)

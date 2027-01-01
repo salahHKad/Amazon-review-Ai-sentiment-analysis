@@ -3,4 +3,5 @@ __pycache__/
 dataset/
 models/*
 !models/.gitkeep
+reports/
 .vscode/
